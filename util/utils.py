@@ -19,11 +19,12 @@ import numpy as np
 from matplotlib import pyplot as plt
 import easyocr
 from paddleocr import PaddleOCR
-reader = easyocr.Reader(['en'])
+reader = easyocr.Reader(['ru', 'en'])
 paddle_ocr = PaddleOCR(
     lang='en',  # other lang also available
     use_angle_cls=False,
-    use_gpu=False,  # using cuda will conflict with pytorch in the same process
+    use_gpu=True,  # using cuda will conflict with pytorch in the same process
+    backend='onnx',
     show_log=False,
     max_batch_size=1024,
     use_dilation=True,  # improves accuracy
