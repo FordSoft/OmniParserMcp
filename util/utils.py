@@ -101,7 +101,7 @@ def get_parsed_content_icon(filtered_boxes, starting_idx, image_source, caption_
             prompt = "<CAPTION>"
         else:
             prompt = "The image shows"
-    
+
     generated_texts = []
     device = model.device
     for i in range(0, len(croped_pil_image), batch_size):
@@ -119,7 +119,79 @@ def get_parsed_content_icon(filtered_boxes, starting_idx, image_source, caption_
         generated_text = processor.batch_decode(generated_ids, skip_special_tokens=True)
         generated_text = [gen.strip() for gen in generated_text]
         generated_texts.extend(generated_text)
-    
+
+    return generated_texts
+
+
+@torch.inference_mode()
+def describe_images_batch(images: List[Image.Image], caption_model_processor, prompt: str = '<MORE_DETAILED_CAPTION>', batch_size: int = 32) -> List[str]:
+    """
+    Generate natural-language descriptions for a batch of full-size images with Florence-2.
+
+    Unlike `get_parsed_content_icon`, this function does NOT crop icons — it feeds the
+    whole image into the model. Designed to be driven by `microsoft/Florence-2-base`
+    (or any fine-tune sharing the Florence-2 architecture) from the `/about` API.
+
+    Args:
+        images: List of PIL Images to describe. Order is preserved in the output.
+        caption_model_processor: Dict with 'model' and 'processor' as returned by
+            `get_caption_model_processor`. Must be a Florence-2 caption model.
+        prompt: Florence-2 task prompt. Useful values:
+            - '<CAPTION>': brief single-sentence caption.
+            - '<DETAILED_CAPTION>': multi-sentence caption.
+            - '<MORE_DETAILED_CAPTION>': thorough paragraph-level description.
+        batch_size: How many images to process per GPU forward pass.
+
+    Returns:
+        List of generated descriptions in the same order as the input images.
+    """
+    if not images:
+        return []
+
+    model, processor = caption_model_processor['model'], caption_model_processor['processor']
+    device = model.device
+
+    # Florence-2 was trained for the icon/caption domain, so resizing is left to the
+    # processor's own image preprocessor. We only convert to RGB to drop alpha.
+    pil_batch = [img.convert("RGB") if isinstance(img, Image.Image) else Image.fromarray(img).convert("RGB") for img in images]
+
+    generated_texts: List[str] = []
+    for i in range(0, len(pil_batch), batch_size):
+        batch = pil_batch[i:i + batch_size]
+        if model.device.type == 'cuda':
+            inputs = processor(
+                images=batch,
+                text=[prompt] * len(batch),
+                return_tensors="pt",
+            ).to(device=device, dtype=torch.float16)
+        else:
+            inputs = processor(
+                images=batch,
+                text=[prompt] * len(batch),
+                return_tensors="pt",
+            ).to(device=device)
+
+        if 'florence' in model.config.name_or_path:
+            generated_ids = model.generate(
+                input_ids=inputs["input_ids"],
+                pixel_values=inputs["pixel_values"],
+                max_new_tokens=256,
+                num_beams=1,
+                do_sample=False,
+            )
+        else:
+            generated_ids = model.generate(
+                **inputs,
+                max_length=200,
+                num_beams=5,
+                no_repeat_ngram_size=2,
+                early_stopping=True,
+                num_return_sequences=1,
+            )
+
+        decoded = processor.batch_decode(generated_ids, skip_special_tokens=True)
+        generated_texts.extend([text.strip() for text in decoded])
+
     return generated_texts
 
 
