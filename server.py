@@ -28,10 +28,17 @@ CAPTION_PROCESSOR = get_caption_model_processor(
 # Базовая модель Florence-2 для эндпоинта /about (полноразмерные описания изображений).
 # Загружается отдельно от тонко-настроенной icon_caption_florence, потому что та обучена
 # на коротких описаниях иконок и плохо справляется с задачами <DETAILED_CAPTION>/<MORE_DETAILED_CAPTION>.
+# Используем fine-tune MiaoshouAI/Florence-2-base-PromptGen-v2.0 — он заточен под
+# развёрнутые подсказки и лучше работает с <MORE_DETAILED_CAPTION> на полноразмерных UI-скриншотах.
+# Чекпоинт уже скачан локально в weights/Florence-2-base-PromptGen-v2.0 — грузим оттуда,
+# чтобы не зависеть от сети при старте сервера.
 ABOUT_CAPTION_PROCESSOR = get_caption_model_processor(
     model_name="florence2",
-    model_name_or_path="microsoft/Florence-2-base",
-    device="cuda"
+    model_name_or_path="weights/Florence-2-base-PromptGen-v2.0",
+    device="cuda",
+    precision="bf16",
+    attention="sdpa",
+    convert_to_safetensors=False,
 )
 
 @app.post("/parse")
@@ -148,6 +155,14 @@ async def about_images(
             ABOUT_CAPTION_PROCESSOR,
             prompt=prompt,
             batch_size=batch_size,
+            task="more_detailed_caption",
+            text_input="",
+            fill_mask=True,
+            keep_model_loaded=False,
+            output_mask_select="",
+            max_new_tokens=1024,
+            num_beams=3,
+            do_sample=True,
         )
 
         result = [

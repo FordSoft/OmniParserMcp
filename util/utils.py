@@ -36,7 +36,7 @@ import base64
 import os
 import ast
 import torch
-from typing import Tuple, List, Union
+from typing import Tuple, List, Union, Optional
 from torchvision.ops import box_convert
 import re
 from torchvision.transforms import ToPILImage
@@ -45,27 +45,56 @@ import torchvision.transforms as T
 from util.box_annotator import BoxAnnotator 
 
 
-def get_caption_model_processor(model_name, model_name_or_path="Salesforce/blip2-opt-2.7b", device=None):
+def get_caption_model_processor(
+    model_name,
+    model_name_or_path="Salesforce/blip2-opt-2.7b",
+    device=None,
+    precision="fp16",
+    attention=None,
+    convert_to_safetensors=False,
+):
+    """
+    Загружает процессор и модель для генерации описаний.
+
+    Args:
+        model_name: "blip2" или "florence2".
+        model_name_or_path: путь/имя чекпоинта на HF Hub или локальный путь.
+        device: "cuda" / "cpu". По умолчанию — авто.
+        precision: "fp32" | "fp16" | "bf16". Маппится в torch_dtype.
+        attention: None | "eager" | "sdpa" | "flash_attention_2".
+            Маппится в attn_implementation при загрузке.
+        convert_to_safetensors: флаг сохранения конвертации в safetensors.
+            Для HF transformers обычно auto-detect; оставлен для совместимости с
+            конфигом /about-эндпоинта.
+    """
     if not device:
         device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    dtype_map = {
+        "fp32": torch.float32,
+        "fp16": torch.float16,
+        "bf16": torch.bfloat16,
+    }
+    torch_dtype = dtype_map.get(precision, torch.float16)
+
+    # kwargs для загрузки самой модели (НЕ процессора — там attn_implementation не нужен)
+    model_load_kwargs = {"torch_dtype": torch_dtype, "trust_remote_code": True}
+    if attention:
+        model_load_kwargs["attn_implementation"] = attention
+
     if model_name == "blip2":
         from transformers import Blip2Processor, Blip2ForConditionalGeneration
         processor = Blip2Processor.from_pretrained("Salesforce/blip2-opt-2.7b")
-        if device == 'cpu':
-            model = Blip2ForConditionalGeneration.from_pretrained(
-            model_name_or_path, device_map=None, torch_dtype=torch.float32
-        ) 
-        else:
-            model = Blip2ForConditionalGeneration.from_pretrained(
-            model_name_or_path, device_map=None, torch_dtype=torch.float16
+        model = Blip2ForConditionalGeneration.from_pretrained(
+            model_name_or_path, device_map=None, **model_load_kwargs
         ).to(device)
     elif model_name == "florence2":
-        from transformers import AutoProcessor, AutoModelForCausalLM 
+        from transformers import AutoProcessor, AutoModelForCausalLM
+        # Процессор всегда тянем от базовой Florence-2 — у всех её форков одинаковый API.
         processor = AutoProcessor.from_pretrained("microsoft/Florence-2-base", trust_remote_code=True)
-        if device == 'cpu':
-            model = AutoModelForCausalLM.from_pretrained(model_name_or_path, torch_dtype=torch.float32, trust_remote_code=True)
-        else:
-            model = AutoModelForCausalLM.from_pretrained(model_name_or_path, torch_dtype=torch.float16, trust_remote_code=True).to(device)
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name_or_path, **model_load_kwargs
+        ).to(device)
     return {'model': model.to(device), 'processor': processor}
 
 
@@ -104,12 +133,15 @@ def get_parsed_content_icon(filtered_boxes, starting_idx, image_source, caption_
 
     generated_texts = []
     device = model.device
+    # Матчим dtype модели, чтобы не словить
+    # "Input type (Half) and bias type (BFloat16) should be the same"
+    model_dtype = next(model.parameters()).dtype
     for i in range(0, len(croped_pil_image), batch_size):
         start = time.time()
         batch = croped_pil_image[i:i+batch_size]
         t1 = time.time()
         if model.device.type == 'cuda':
-            inputs = processor(images=batch, text=[prompt]*len(batch), return_tensors="pt", do_resize=False).to(device=device, dtype=torch.float16)
+            inputs = processor(images=batch, text=[prompt]*len(batch), return_tensors="pt", do_resize=False).to(device=device, dtype=model_dtype)
         else:
             inputs = processor(images=batch, text=[prompt]*len(batch), return_tensors="pt").to(device=device)
         if 'florence' in model.config.name_or_path:
@@ -123,8 +155,42 @@ def get_parsed_content_icon(filtered_boxes, starting_idx, image_source, caption_
     return generated_texts
 
 
+# Маппинг snake_case → официальный Florence-2 task prompt.
+# Используется в `describe_images_batch`, когда вызывающий код передаёт `task`
+# в стиле короткой строки ("more_detailed_caption"), а не полного тега (<MORE_DETAILED_CAPTION>).
+FLORENCE2_TASK_PROMPTS = {
+    "caption": "<CAPTION>",
+    "detailed_caption": "<DETAILED_CAPTION>",
+    "more_detailed_caption": "<MORE_DETAILED_CAPTION>",
+    "od": "<OD>",
+    "dense_region_caption": "<DENSE_REGION_CAPTION>",
+    "region_proposal": "<REGION_PROPOSAL>",
+    "caption_to_phrase_grounding": "<CAPTION_TO_PHRASE_GROUNDING>",
+    "referring_expression_segmentation": "<REFERRING_EXPRESSION_SEGMENTATION>",
+    "region_to_segmentation": "<REGION_TO_SEGMENTATION>",
+    "open_vocabulary_detection": "<OPEN_VOCABULARY_DETECTION>",
+    "region_to_category": "<REGION_TO_CATEGORY>",
+    "region_to_description": "<REGION_TO_DESCRIPTION>",
+    "ocr": "<OCR>",
+    "ocr_with_region": "<OCR_WITH_REGION>",
+}
+
+
 @torch.inference_mode()
-def describe_images_batch(images: List[Image.Image], caption_model_processor, prompt: str = '<MORE_DETAILED_CAPTION>', batch_size: int = 32) -> List[str]:
+def describe_images_batch(
+    images: List[Image.Image],
+    caption_model_processor,
+    prompt: str = '<MORE_DETAILED_CAPTION>',
+    batch_size: int = 32,
+    task: Optional[str] = None,
+    text_input: str = "",
+    fill_mask: bool = False,
+    keep_model_loaded: bool = False,
+    output_mask_select: str = "",
+    max_new_tokens: int = 256,
+    num_beams: int = 1,
+    do_sample: bool = False,
+) -> List[str]:
     """
     Generate natural-language descriptions for a batch of full-size images with Florence-2.
 
@@ -136,11 +202,23 @@ def describe_images_batch(images: List[Image.Image], caption_model_processor, pr
         images: List of PIL Images to describe. Order is preserved in the output.
         caption_model_processor: Dict with 'model' and 'processor' as returned by
             `get_caption_model_processor`. Must be a Florence-2 caption model.
-        prompt: Florence-2 task prompt. Useful values:
-            - '<CAPTION>': brief single-sentence caption.
-            - '<DETAILED_CAPTION>': multi-sentence caption.
-            - '<MORE_DETAILED_CAPTION>': thorough paragraph-level description.
+        prompt: Florence-2 task prompt (например "<MORE_DETAILED_CAPTION>").
+            Если задан `task`, он маппится через FLORENCE2_TASK_PROMPTS и
+            переопределяет `prompt`.
         batch_size: How many images to process per GPU forward pass.
+        task: Альтернативный snake_case-ключ задачи Florence-2. Если указан,
+            используется вместо `prompt`. Например: "more_detailed_caption".
+        text_input: Дополнительный текстовый ввод (для задач вроде
+            CAPTION_TO_PHRASE_GROUNDING). Сейчас пробрасывается как есть.
+        fill_mask: Флаг для задач заполнения маски — в текущем caption-пайплайне
+            не используется, принимается для совместимости с конфигом /about.
+        keep_model_loaded: Флаг удержания модели в памяти. На уровне функции
+            всегда True (модель живёт в caption_model_processor), принимается
+            для совместимости с конфигом.
+        output_mask_select: Селектор маски на выходе — для caption-задач пуст.
+        max_new_tokens: Максимум новых токенов на одно изображение.
+        num_beams: Ширина beam search.
+        do_sample: Включить сэмплирование (иначе greedy/beam).
 
     Returns:
         List of generated descriptions in the same order as the input images.
@@ -148,8 +226,23 @@ def describe_images_batch(images: List[Image.Image], caption_model_processor, pr
     if not images:
         return []
 
+    # task (snake_case) перебивает prompt, если передан
+    if task:
+        prompt = FLORENCE2_TASK_PROMPTS.get(task, prompt)
+
+    # fill_mask / keep_model_loaded / output_mask_select — флаги для fill-mask и
+    # сегментационных задач Florence-2; в caption-пайплайне не задействованы.
+    # Принимаются здесь, чтобы сигнатура соответствовала конфигу /about-эндпоинта.
+    _ = (fill_mask, keep_model_loaded, output_mask_select)
+    # text_input — дополнительный текст-условие (используется в grounding-задачах).
+    # Для caption-промптов оставляется как есть (обычно "").
+    _ = text_input
+
     model, processor = caption_model_processor['model'], caption_model_processor['processor']
     device = model.device
+    # Берём dtype прямо с модели, чтобы pixel_values/input_ids матчились с весами
+    # (модель может быть fp16, bf16 или fp32 — форсить один тип больше нельзя).
+    model_dtype = next(model.parameters()).dtype
 
     # Florence-2 was trained for the icon/caption domain, so resizing is left to the
     # processor's own image preprocessor. We only convert to RGB to drop alpha.
@@ -163,7 +256,7 @@ def describe_images_batch(images: List[Image.Image], caption_model_processor, pr
                 images=batch,
                 text=[prompt] * len(batch),
                 return_tensors="pt",
-            ).to(device=device, dtype=torch.float16)
+            ).to(device=device, dtype=model_dtype)
         else:
             inputs = processor(
                 images=batch,
@@ -175,15 +268,15 @@ def describe_images_batch(images: List[Image.Image], caption_model_processor, pr
             generated_ids = model.generate(
                 input_ids=inputs["input_ids"],
                 pixel_values=inputs["pixel_values"],
-                max_new_tokens=256,
-                num_beams=1,
-                do_sample=False,
+                max_new_tokens=max_new_tokens,
+                num_beams=num_beams,
+                do_sample=do_sample,
             )
         else:
             generated_ids = model.generate(
                 **inputs,
-                max_length=200,
-                num_beams=5,
+                max_length=max_new_tokens,
+                num_beams=num_beams,
                 no_repeat_ngram_size=2,
                 early_stopping=True,
                 num_return_sequences=1,
